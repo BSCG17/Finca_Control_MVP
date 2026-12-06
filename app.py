@@ -29,6 +29,9 @@ st.markdown("""
 .stApp{background:var(--fc-bg)!important}
 [data-testid="stSidebar"]{background:#173f35!important}
 [data-testid="stSidebar"] *{color:#f4fff7!important}
+@media (min-width: 992px){
+  [data-testid="stSidebar"][aria-expanded="true"]{min-width:393px!important;width:393px!important}
+}
 .hero{background:linear-gradient(120deg,#173f35,#287653);padding:22px 26px;border-radius:17px;color:white;margin-bottom:16px}
 .hero h1{margin:0;color:white}
 .hero p{margin:5px 0 0;color:#d9eee1}
@@ -47,16 +50,21 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"]{color:var(--fc-text)!i
 URL=st.secrets.get("SUPABASE_URL",os.getenv("SUPABASE_URL",""))
 KEY=st.secrets.get("SUPABASE_ANON_KEY",os.getenv("SUPABASE_ANON_KEY",""))
 BUCKET="finca-comprobantes"
+REFRESH_SECONDS=300   # actualización automática de la pantalla (5 minutos)
+CACHE_TTL=240         # los datos se guardan en caché 4 min: menos consultas a Supabase
 
 def money(v):
     try:return "$ "+f"{float(v):,.0f}".replace(",","X").replace(".",",").replace("X",".")
     except:return "$ 0"
 
 def db():
-    return create_client(URL,KEY) if URL and KEY else None
+    if not (URL and KEY): return None
+    if "sb_client" not in st.session_state:
+        st.session_state["sb_client"]=create_client(URL,KEY)
+    return st.session_state["sb_client"]
 
 def logout():
-    for k in ["access_token","refresh_token","user_email","user_id","role"]: st.session_state.pop(k,None)
+    for k in ["access_token","refresh_token","user_email","user_id","role","sb_client"]: st.session_state.pop(k,None)
     st.rerun()
 
 def login():
@@ -90,30 +98,38 @@ try:
 except Exception:
     logout()
 
-def select(table,order=None,desc=True):
+@st.cache_data(ttl=CACHE_TTL,show_spinner=False)
+def load_table(table,user_id,_client):
+    # _client lleva guion bajo para que Streamlit no intente "hashearlo".
     # Algunas tablas usan updated_at/changed_at y otras created_at; evitamos
     # asumir una columna común para no romper la carga.
-    return supabase.table(table).select("*").execute().data or []
+    return _client.table(table).select("*").execute().data or []
+def select(table,order=None,desc=True):
+    return load_table(table,st.session_state["user_id"],supabase)
 def insert(table,data):
     data["created_by"]=st.session_state["user_id"]
     supabase.table(table).insert(data).execute()
+    st.cache_data.clear()
 def update(table,rid,data):
     data["updated_by"]=st.session_state["user_id"]
     supabase.table(table).update(data).eq("id",rid).execute()
+    st.cache_data.clear()
 def delete(table,rid):
     supabase.table(table).delete().eq("id",rid).execute()
+    st.cache_data.clear()
 def admin():
     return st.session_state.get("role")=="admin"
 
-try:
-    roles=supabase.table("user_roles").select("role").eq("user_id",st.session_state["user_id"]).execute().data
-    st.session_state["role"]=roles[0]["role"] if roles else "partner"
-except Exception:
-    st.error("Falta aplicar la migración SQL de Finca Control 2.0. No continúes registrando cambios hasta ejecutarla.")
-    st.stop()
+if "role" not in st.session_state:
+    try:
+        roles=supabase.table("user_roles").select("role").eq("user_id",st.session_state["user_id"]).execute().data
+        st.session_state["role"]=roles[0]["role"] if roles else "partner"
+    except Exception:
+        st.error("Falta aplicar la migración SQL de Finca Control 2.0. No continúes registrando cambios hasta ejecutarla.")
+        st.stop()
 
-# Pull current records. Auto-refresh gives all four sessions near-live updates.
-st_autorefresh(interval=5000,key="fc2_refresh")
+# Auto-refresh cada 5 min + datos en caché; el botón "Actualizar ahora" fuerza la recarga.
+st_autorefresh(interval=REFRESH_SECONDS*1000,key="fc2_refresh")
 tables=["expenses","contributions","workers","inventory","sales","harvests","receipts","partner_shares","audit_log","farm_config"]
 try:
     data={t:select(t) for t in tables}
@@ -146,7 +162,9 @@ with st.sidebar:
     if admin(): menu.append("Administración")
     page=st.radio("MENÚ",menu)
     st.divider(); st.caption(st.session_state["user_email"])
-    st.caption("Actualización automática cada 5 segundos")
+    st.caption(f"Actualización automática cada {REFRESH_SECONDS//60} minutos")
+    if st.button("🔄 Actualizar ahora",use_container_width=True):
+        st.cache_data.clear(); st.rerun()
     if st.button("Cerrar sesión",use_container_width=True): logout()
 
 st.markdown('<div class="hero"><h1>🍌 FINCA CONTROL 2.0</h1><p>Control de inversión, gastos, producción y rentabilidad · Pesos colombianos</p></div>',unsafe_allow_html=True)
@@ -279,13 +297,15 @@ elif page=="Facturas y recibos":
         st.success("Documento guardado."); st.rerun()
     if receipts:
         st.dataframe(frame(receipts).drop(columns=["storage_path"],errors="ignore"),use_container_width=True,hide_index=True)
-        for rec in receipts:
-            if rec.get("storage_path"):
-                with st.expander(f'{rec.get("doc_type")} · {rec.get("file_name") or rec.get("number") or rec["id"]}'):
-                    try:
-                        signed=supabase.storage.from_(BUCKET).create_signed_url(rec["storage_path"],300)
-                        st.link_button("Abrir archivo (enlace válido 5 minutos)",signed["signedURL"])
-                    except Exception: st.warning("No se pudo generar el enlace. Comprueba permisos de Storage.")
+        with_file=[r for r in receipts if r.get("storage_path")]
+        if with_file:
+            file_opts={f'{r.get("doc_type")} · {r.get("file_name") or r.get("number") or r["id"]} · {str(r.get("id"))[:8]}':r for r in with_file}
+            chosen_file=st.selectbox("Abrir un archivo adjunto",list(file_opts))
+            if st.button("Generar enlace"):
+                try:
+                    signed=supabase.storage.from_(BUCKET).create_signed_url(file_opts[chosen_file]["storage_path"],300)
+                    st.link_button("Abrir archivo (enlace válido 5 minutos)",signed["signedURL"])
+                except Exception: st.warning("No se pudo generar el enlace. Comprueba permisos de Storage.")
     else: st.info("No hay documentos.")
 
 elif page=="Ingresos y ventas":
@@ -415,7 +435,7 @@ elif page=="Administración" and admin():
         hectares=st.number_input("Superficie real de la finca (hectáreas)",min_value=0.1,max_value=1000.0,value=current_hectares,step=0.1)
         save_area=st.form_submit_button("Guardar superficie")
     if save_area:
-        supabase.table("farm_config").upsert({"id":1,"hectares":hectares,"updated_by":st.session_state["user_id"]}).execute()
+        supabase.table("farm_config").upsert({"id":1,"hectares":hectares,"updated_by":st.session_state["user_id"]}).execute(); st.cache_data.clear()
         st.success("Superficie guardada."); st.rerun()
     st.warning("La suma de los porcentajes debe ser exactamente 100 %. Configura nombres y porcentajes acordados entre los cuatro socios.")
     existing={x["partner"]:x for x in shares}
@@ -431,6 +451,7 @@ elif page=="Administración" and admin():
         else:
             for n,pct in entries:
                 supabase.table("partner_shares").upsert({"partner":n,"share_percent":pct,"updated_by":st.session_state["user_id"]},on_conflict="partner").execute()
+            st.cache_data.clear()
             st.success("Participaciones guardadas."); st.rerun()
     st.divider()
     st.markdown("#### Exportación general")
@@ -440,4 +461,4 @@ elif page=="Administración" and admin():
     st.caption("Para asignar administradores, sigue las instrucciones de migration_v2.sql.")
 
 st.divider()
-st.caption("Finca Control 2.0 · Supabase PostgreSQL + Storage · COP · Actualización automática cada 5 segundos")
+st.caption("Finca Control 2.0 · Supabase PostgreSQL + Storage · COP · Actualización automática cada 5 minutos")
