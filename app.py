@@ -9,12 +9,38 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(page_title="Finca Control 2.0", page_icon="🍌", layout="wide")
 st.markdown("""
 <style>
-.stApp{background:#f4f7f2}
-[data-testid="stSidebar"]{background:#173f35}
+:root{
+  color-scheme: light dark;
+  --fc-bg:#f4f7f2;
+  --fc-card:#ffffff;
+  --fc-border:#e1e9df;
+  --fc-text:#1b2b24;
+  --fc-muted:#5b6b63;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --fc-bg:#0f1a15;
+    --fc-card:#1b2a23;
+    --fc-border:#2d4136;
+    --fc-text:#e8f3ec;
+    --fc-muted:#a9bdb1;
+  }
+}
+.stApp{background:var(--fc-bg)!important}
+[data-testid="stSidebar"]{background:#173f35!important}
 [data-testid="stSidebar"] *{color:#f4fff7!important}
 .hero{background:linear-gradient(120deg,#173f35,#287653);padding:22px 26px;border-radius:17px;color:white;margin-bottom:16px}
-.hero h1{margin:0;color:white}.hero p{margin:5px 0 0;color:#d9eee1}
-div[data-testid="stMetric"]{background:white;border:1px solid #e1e9df;padding:12px;border-radius:12px}
+.hero h1{margin:0;color:white}
+.hero p{margin:5px 0 0;color:#d9eee1}
+div[data-testid="stMetric"]{
+  background:var(--fc-card);
+  border:1px solid var(--fc-border);
+  padding:12px;border-radius:12px;
+  color:var(--fc-text);
+}
+div[data-testid="stMetric"] label,
+div[data-testid="stMetric"] [data-testid="stMetricLabel"]{color:var(--fc-muted)!important}
+div[data-testid="stMetric"] [data-testid="stMetricValue"]{color:var(--fc-text)!important}
 </style>
 """, unsafe_allow_html=True)
 
@@ -112,7 +138,7 @@ def period_filter(rows,field,start,end):
     return [r for r in rows if r.get(field) and start<=str(r[field])[:10]<=end]
 
 with st.sidebar:
-    st.markdown("## 🌱 FINCA CONTROL")
+    st.markdown("## 🍌 FINCA CONTROL")
     st.caption("Plantación de plátano · 3–5 ha")
     menu=[ "Dashboard","Gastos y compras","Aportaciones","Trabajadores y jornales","Inventario",
           "Facturas y recibos","Ingresos y ventas","Producción y cosecha","Gestión de registros",
@@ -123,7 +149,7 @@ with st.sidebar:
     st.caption("Actualización automática cada 5 segundos")
     if st.button("Cerrar sesión",use_container_width=True): logout()
 
-st.markdown('<div class="hero"><h1>🌱 FINCA CONTROL 2.0</h1><p>Control de inversión, gastos, producción y rentabilidad · Pesos colombianos</p></div>',unsafe_allow_html=True)
+st.markdown('<div class="hero"><h1>🍌 FINCA CONTROL 2.0</h1><p>Control de inversión, gastos, producción y rentabilidad · Pesos colombianos</p></div>',unsafe_allow_html=True)
 cost_exp=sum(float(x.get("total") or 0) for x in expenses)
 cost_workers=sum(float(x.get("total") or 0) for x in workers)
 sales_total=sum(float(x.get("total") or 0) for x in sales)
