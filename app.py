@@ -169,8 +169,11 @@ if page=="Dashboard":
         else: st.info("Aún no hay gastos.")
     with r:
         st.markdown("#### Últimos movimientos")
-        recent=sorted(expenses+contributions+sales,key=lambda x:x.get("created_at",""),reverse=True)[:10]
-        st.dataframe(frame(recent),use_container_width=True,hide_index=True) if recent else st.info("Sin movimientos.")
+        recent=sorted(expenses+contributions+sales,key=lambda x:x.get("created_at") or "",reverse=True)[:10]
+        if recent:
+            st.dataframe(frame(recent),use_container_width=True,hide_index=True)
+        else:
+            st.info("Sin movimientos.")
     st.caption("Nota: el resultado incluye los jornales registrados aparte. No dupliques esos mismos jornales también como gastos.")
 
 elif page=="Gastos y compras":
@@ -222,7 +225,10 @@ elif page=="Aportaciones":
     if ok:
         if not p.strip() or amt<=0: st.warning("Indica socio e importe.")
         else: insert("contributions",{"partner":p,"amount":amt,"contributed_on":str(dt),"method":method,"reference":ref,"notes":note}); st.success("Aportación registrada."); st.rerun()
-    st.dataframe(frame(contributions),use_container_width=True,hide_index=True) if contributions else st.info("Sin aportaciones.")
+    if contributions:
+        st.dataframe(frame(contributions),use_container_width=True,hide_index=True)
+    else:
+        st.info("Sin aportaciones.")
 
 elif page=="Trabajadores y jornales":
     st.subheader("Trabajadores y jornales")
@@ -233,7 +239,10 @@ elif page=="Trabajadores y jornales":
     if ok:
         if not worker.strip() or days*rate<=0: st.warning("Completa trabajador y valor.")
         else: insert("workers",{"worker":worker,"work_date":str(dt),"task":task,"days":days,"daily_rate":rate,"total":days*rate,"status":status}); st.success("Jornal guardado."); st.rerun()
-    st.dataframe(frame(workers),use_container_width=True,hide_index=True) if workers else st.info("Sin jornales.")
+    if workers:
+        st.dataframe(frame(workers),use_container_width=True,hide_index=True)
+    else:
+        st.info("Sin jornales.")
 
 elif page=="Inventario":
     st.subheader("Inventario de insumos")
@@ -244,7 +253,10 @@ elif page=="Inventario":
     if ok:
         if prod.strip(): insert("inventory",{"product":prod,"category":cat,"quantity":qty,"unit":unit,"min_stock":minimum,"location":loc}); st.success("Producto guardado."); st.rerun()
         else: st.warning("Escribe el nombre.")
-    st.dataframe(frame(inventory),use_container_width=True,hide_index=True) if inventory else st.info("Inventario vacío.")
+    if inventory:
+        st.dataframe(frame(inventory),use_container_width=True,hide_index=True)
+    else:
+        st.info("Inventario vacío.")
     low=[i for i in inventory if float(i.get("quantity") or 0)<=float(i.get("min_stock") or 0)]
     if low: st.warning("Stock bajo: "+", ".join(i["product"] for i in low))
 
@@ -286,7 +298,10 @@ elif page=="Ingresos y ventas":
     if ok:
         if qty*price<=0: st.warning("Cantidad y precio deben ser mayores que cero.")
         else: insert("sales",{"sale_date":str(dt),"buyer":buyer,"product":prod,"quantity":qty,"unit":unit,"unit_price":price,"total":qty*price,"notes":notes}); st.success("Venta guardada."); st.rerun()
-    st.dataframe(frame(sales),use_container_width=True,hide_index=True) if sales else st.info("Sin ventas.")
+    if sales:
+        st.dataframe(frame(sales),use_container_width=True,hide_index=True)
+    else:
+        st.info("Sin ventas.")
 
 elif page=="Producción y cosecha":
     st.subheader("Producción y cosecha")
@@ -298,7 +313,10 @@ elif page=="Producción y cosecha":
     if ok:
         if qty<=0: st.warning("Introduce cantidad.")
         else: insert("harvests",{"harvest_date":str(dt),"plot":plot,"quality":quality,"quantity":qty,"unit":unit,"rejected":rejected,"notes":notes}); st.success("Cosecha guardada."); st.rerun()
-    st.dataframe(frame(harvests),use_container_width=True,hide_index=True) if harvests else st.info("Sin cosechas.")
+    if harvests:
+        st.dataframe(frame(harvests),use_container_width=True,hide_index=True)
+    else:
+        st.info("Sin cosechas.")
 
 elif page=="Gestión de registros":
     st.subheader("Edición y control de movimientos")
@@ -384,7 +402,10 @@ elif page=="Auditoría":
     st.subheader("Registro de auditoría")
     st.caption("Historial automático de altas, modificaciones y eliminaciones. El registro lo genera la base de datos.")
     logs=data["audit_log"]
-    st.dataframe(frame(logs),use_container_width=True,hide_index=True) if logs else st.info("Todavía no hay eventos auditados.")
+    if logs:
+        st.dataframe(frame(logs),use_container_width=True,hide_index=True)
+    else:
+        st.info("Todavía no hay eventos auditados.")
     st.download_button("⬇️ Exportar auditoría",excel_bytes({"Auditoría":logs}),"auditoria_finca.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 elif page=="Administración" and admin():
