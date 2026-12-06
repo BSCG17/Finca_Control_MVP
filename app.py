@@ -1,326 +1,396 @@
 import os
 from datetime import date, datetime
-from decimal import Decimal
+from io import BytesIO
 import streamlit as st
 import pandas as pd
-from supabase import create_client, Client
+from supabase import create_client
 from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="Finca Control", page_icon="🌱", layout="wide")
-
+st.set_page_config(page_title="Finca Control 2.0", page_icon="🍌", layout="wide")
 st.markdown("""
 <style>
-.stApp {background: #f5f7f3;}
-[data-testid="stSidebar"] {background: #173f35;}
-[data-testid="stSidebar"] * {color: #f4fff7 !important;}
-.hero {background:linear-gradient(120deg,#173f35,#287653);padding:24px 28px;border-radius:18px;color:white;margin-bottom:18px}
-.hero h1 {margin:0;color:white}
-.hero p {margin:6px 0 0;color:#d9eee1}
-.metric {background:white;padding:16px;border-radius:14px;border:1px solid #e4eae3}
-.small {color:#64756b;font-size:13px}
+.stApp{background:#f4f7f2}
+[data-testid="stSidebar"]{background:#173f35}
+[data-testid="stSidebar"] *{color:#f4fff7!important}
+.hero{background:linear-gradient(120deg,#173f35,#287653);padding:22px 26px;border-radius:17px;color:white;margin-bottom:16px}
+.hero h1{margin:0;color:white}.hero p{margin:5px 0 0;color:#d9eee1}
+div[data-testid="stMetric"]{background:white;border:1px solid #e1e9df;padding:12px;border-radius:12px}
 </style>
 """, unsafe_allow_html=True)
 
-URL = st.secrets.get("SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
-KEY = st.secrets.get("SUPABASE_ANON_KEY", os.getenv("SUPABASE_ANON_KEY", ""))
+URL=st.secrets.get("SUPABASE_URL",os.getenv("SUPABASE_URL",""))
+KEY=st.secrets.get("SUPABASE_ANON_KEY",os.getenv("SUPABASE_ANON_KEY",""))
+BUCKET="finca-comprobantes"
 
 def money(v):
-    try:
-        return "$ " + f"{float(v):,.0f}".replace(",", ".")
-    except Exception:
-        return "$ 0"
+    try:return "$ "+f"{float(v):,.0f}".replace(",","X").replace(".",",").replace("X",".")
+    except:return "$ 0"
 
-def get_client():
-    if not URL or not KEY:
-        return None
-    return create_client(URL, KEY)
+def db():
+    return create_client(URL,KEY) if URL and KEY else None
 
 def logout():
-    st.session_state.pop("access_token", None)
-    st.session_state.pop("user_email", None)
+    for k in ["access_token","refresh_token","user_email","user_id","role"]: st.session_state.pop(k,None)
     st.rerun()
 
-def login_screen():
-    st.markdown('<div class="hero"><h1>🌱 FINCA CONTROL</h1><p>Administración compartida de tu plantación de plátano · COP</p></div>', unsafe_allow_html=True)
+def login():
+    st.markdown('<div class="hero"><h1>🍌 FINCA CONTROL 2.0</h1><p>Administración agrícola y financiera compartida · COP</p></div>',unsafe_allow_html=True)
     st.subheader("Acceso de socios")
-    st.caption("Cada una de las cuatro personas debe tener su propio usuario. Los datos se comparten en la misma finca.")
     with st.form("login"):
-        email = st.text_input("Correo electrónico")
-        password = st.text_input("Contraseña", type="password")
-        submitted = st.form_submit_button("Ingresar", use_container_width=True)
-    if submitted:
+        email=st.text_input("Correo electrónico")
+        password=st.text_input("Contraseña",type="password")
+        go=st.form_submit_button("Ingresar",use_container_width=True)
+    if go:
         try:
-            result = supabase.auth.sign_in_with_password({"email": email, "password": password})
-            st.session_state["access_token"] = result.session.access_token
-            st.session_state["user_email"] = result.user.email
+            r=supabase.auth.sign_in_with_password({"email":email,"password":password})
+            st.session_state.update(access_token=r.session.access_token,refresh_token=r.session.refresh_token,
+                                    user_email=r.user.email,user_id=str(r.user.id))
             st.rerun()
-        except Exception as e:
-            st.error("No se pudo iniciar sesión. Revisa el correo y la contraseña.")
-            st.caption(str(e))
-    st.info("El administrador crea los cuatro usuarios desde Supabase → Authentication → Users → Add user.")
+        except Exception: st.error("No se pudo iniciar sesión. Comprueba tus credenciales.")
+    st.caption("Cada socio debe entrar con su propia cuenta.")
 
-supabase = get_client()
-if supabase is None:
-    st.error("Falta configurar Supabase. Sigue el archivo README incluido en el proyecto.")
-    st.stop()
-
+supabase=db()
+if not supabase:
+    st.error("Faltan SUPABASE_URL y SUPABASE_ANON_KEY en los Secrets del hosting."); st.stop()
 if "access_token" not in st.session_state:
-    login_screen()
-    st.stop()
-
-# Restore authenticated client session on each Streamlit rerun
+    login(); st.stop()
 try:
-    supabase.auth.set_session(st.session_state["access_token"], "")
-except Exception:
-    pass
-
-# Use a client carrying the user's JWT so database Row Level Security applies.
-try:
+    supabase.auth.set_session(st.session_state["access_token"],st.session_state["refresh_token"])
+    session=supabase.auth.get_session()
+    if session and session.access_token:
+        st.session_state["access_token"]=session.access_token
+        st.session_state["refresh_token"]=session.refresh_token
     supabase.postgrest.auth(st.session_state["access_token"])
 except Exception:
-    pass
+    logout()
 
-def rows(table, order="created_at", desc=True):
-    return supabase.table(table).select("*").order(order, desc=desc).execute().data or []
+def select(table,order=None,desc=True):
+    # Algunas tablas usan updated_at/changed_at y otras created_at; evitamos
+    # asumir una columna común para no romper la carga.
+    return supabase.table(table).select("*").execute().data or []
+def insert(table,data):
+    data["created_by"]=st.session_state["user_id"]
+    supabase.table(table).insert(data).execute()
+def update(table,rid,data):
+    data["updated_by"]=st.session_state["user_id"]
+    supabase.table(table).update(data).eq("id",rid).execute()
+def delete(table,rid):
+    supabase.table(table).delete().eq("id",rid).execute()
+def admin():
+    return st.session_state.get("role")=="admin"
 
-def add_row(table, payload):
-    payload["created_by"] = st.session_state.get("user_email", "socio")
-    supabase.table(table).insert(payload).execute()
-
-st_autorefresh(interval=5000, key="finca_refresh")
-
-with st.sidebar:
-    st.markdown("## 🌱 Finca Control")
-    st.caption("Plantación de plátano · 3–5 hectáreas")
-    page = st.radio("MENÚ", [
-        "Dashboard", "Gastos y compras", "Aportaciones", "Trabajadores y jornales",
-        "Inventario", "Facturas y recibos", "Ingresos y ventas", "Producción y cosecha"
-    ])
-    st.divider()
-    st.caption("Sesión iniciada")
-    st.write(st.session_state.get("user_email", ""))
-    st.caption("Sincronización automática cada 5 segundos")
-    if st.button("Cerrar sesión", use_container_width=True):
-        logout()
-
-st.markdown('<div class="hero"><h1>🌱 FINCA CONTROL</h1><p>Gestión compartida de la plantación · Pesos colombianos (COP)</p></div>', unsafe_allow_html=True)
-
-# Load core data
 try:
-    expenses = rows("expenses")
-    contributions = rows("contributions")
-    workers = rows("workers")
-    inventory = rows("inventory")
-    sales = rows("sales")
-    harvests = rows("harvests")
-    receipts = rows("receipts")
-except Exception as e:
-    st.error("No se pudieron leer los datos. Comprueba que ejecutaste supabase_schema.sql y configuraste las políticas RLS.")
-    st.exception(e)
+    roles=supabase.table("user_roles").select("role").eq("user_id",st.session_state["user_id"]).execute().data
+    st.session_state["role"]=roles[0]["role"] if roles else "partner"
+except Exception:
+    st.error("Falta aplicar la migración SQL de Finca Control 2.0. No continúes registrando cambios hasta ejecutarla.")
     st.stop()
 
-expense_total = sum(float(x.get("total", 0) or 0) for x in expenses)
-contrib_total = sum(float(x.get("amount", 0) or 0) for x in contributions)
-sales_total = sum(float(x.get("total", 0) or 0) for x in sales)
-balance = sales_total - expense_total
+# Pull current records. Auto-refresh gives all four sessions near-live updates.
+st_autorefresh(interval=5000,key="fc2_refresh")
+tables=["expenses","contributions","workers","inventory","sales","harvests","receipts","partner_shares","audit_log","farm_config"]
+try:
+    data={t:select(t) for t in tables}
+except Exception as e:
+    st.error("No se pudieron cargar las tablas de la versión 2.0. Ejecuta primero migration_v2.sql.")
+    st.exception(e); st.stop()
+expenses=data["expenses"]; contributions=data["contributions"]; workers=data["workers"]
+inventory=data["inventory"]; sales=data["sales"]; harvests=data["harvests"]
+receipts=data["receipts"]; shares=data["partner_shares"]; farm_config=data["farm_config"]
 
-if page == "Dashboard":
-    st.subheader("Resumen general")
-    c1,c2,c3,c4 = st.columns(4)
-    c1.metric("Gastos acumulados", money(expense_total))
-    c2.metric("Aportaciones socios", money(contrib_total))
-    c3.metric("Ingresos por ventas", money(sales_total))
-    c4.metric("Resultado ventas − gastos", money(balance), delta=None)
-    st.caption("Las cifras se actualizan automáticamente cuando cualquier socio registra información.")
-    left,right = st.columns(2)
-    with left:
+def frame(rows):
+    return pd.DataFrame(rows) if rows else pd.DataFrame()
+def excel_bytes(sheets):
+    out=BytesIO()
+    with pd.ExcelWriter(out,engine="openpyxl") as writer:
+        for name,rows in sheets.items():
+            df=frame(rows)
+            if df.empty: df=pd.DataFrame({"Información":["Sin registros"]})
+            df.to_excel(writer,index=False,sheet_name=name[:31])
+    return out.getvalue()
+def period_filter(rows,field,start,end):
+    return [r for r in rows if r.get(field) and start<=str(r[field])[:10]<=end]
+
+with st.sidebar:
+    st.markdown("## 🌱 FINCA CONTROL")
+    st.caption("Plantación de plátano · 3–5 ha")
+    menu=[ "Dashboard","Gastos y compras","Aportaciones","Trabajadores y jornales","Inventario",
+          "Facturas y recibos","Ingresos y ventas","Producción y cosecha","Gestión de registros",
+          "Socios y balances","Informes","Auditoría"]
+    if admin(): menu.append("Administración")
+    page=st.radio("MENÚ",menu)
+    st.divider(); st.caption(st.session_state["user_email"])
+    st.caption("Actualización automática cada 5 segundos")
+    if st.button("Cerrar sesión",use_container_width=True): logout()
+
+st.markdown('<div class="hero"><h1>🌱 FINCA CONTROL 2.0</h1><p>Control de inversión, gastos, producción y rentabilidad · Pesos colombianos</p></div>',unsafe_allow_html=True)
+cost_exp=sum(float(x.get("total") or 0) for x in expenses)
+cost_workers=sum(float(x.get("total") or 0) for x in workers)
+sales_total=sum(float(x.get("total") or 0) for x in sales)
+contrib_total=sum(float(x.get("amount") or 0) for x in contributions)
+
+if page=="Dashboard":
+    st.subheader("Resumen de la finca")
+    a,b,c,d=st.columns(4)
+    a.metric("Gastos registrados",money(cost_exp))
+    b.metric("Aportaciones",money(contrib_total))
+    c.metric("Ventas",money(sales_total))
+    d.metric("Resultado ventas − gastos",money(sales_total-cost_exp-cost_workers))
+    l,r=st.columns(2)
+    with l:
         st.markdown("#### Gastos por categoría")
-        if expenses:
-            df = pd.DataFrame(expenses)
-            chart = df.groupby("category")["total"].sum().sort_values(ascending=False)
-            st.bar_chart(chart)
-        else:
-            st.info("Todavía no hay gastos registrados.")
-    with right:
-        st.markdown("#### Actividad reciente")
-        recent = sorted(expenses + contributions + sales, key=lambda x: x.get("created_at",""), reverse=True)[:8]
-        if recent:
-            st.dataframe(pd.DataFrame(recent), use_container_width=True, hide_index=True)
-        else:
-            st.info("Los movimientos aparecerán aquí.")
-    st.markdown("#### Indicadores del cultivo")
-    a,b,c = st.columns(3)
-    a.metric("Registros de gastos", len(expenses))
-    b.metric("Productos en inventario", len(inventory))
-    c.metric("Registros de cosecha", len(harvests))
+        if expenses: st.bar_chart(pd.DataFrame(expenses).groupby("category")["total"].sum())
+        else: st.info("Aún no hay gastos.")
+    with r:
+        st.markdown("#### Últimos movimientos")
+        recent=sorted(expenses+contributions+sales,key=lambda x:x.get("created_at",""),reverse=True)[:10]
+        st.dataframe(frame(recent),use_container_width=True,hide_index=True) if recent else st.info("Sin movimientos.")
+    st.caption("Nota: el resultado incluye los jornales registrados aparte. No dupliques esos mismos jornales también como gastos.")
 
-elif page == "Gastos y compras":
+elif page=="Gastos y compras":
     st.subheader("Registrar gasto o compra")
-    with st.form("expense_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            spent_on = st.date_input("Fecha", value=date.today())
-            category = st.selectbox("Categoría", ["Preparación del terreno","Semillas y plántulas","Fertilizantes","Agroquímicos","Mano de obra","Transporte","Maquinaria y herramientas","Riego","Otros"])
-            description = st.text_input("Descripción", placeholder="Ej. Compra de abono orgánico")
-            supplier = st.text_input("Proveedor")
-        with col2:
-            quantity = st.number_input("Cantidad", min_value=0.0, step=1.0)
-            unit = st.text_input("Unidad", placeholder="sacos, jornales, litros...")
-            unit_price = st.number_input("Precio unitario (COP)", min_value=0.0, step=1000.0)
-            paid_by = st.text_input("Pagado por (socio)")
-        notes = st.text_area("Observaciones")
-        total = quantity * unit_price
-        st.write("**Total:**", money(total))
-        ok = st.form_submit_button("Guardar gasto", use_container_width=True)
+    with st.form("expense_add",clear_on_submit=True):
+        x1,x2=st.columns(2)
+        with x1:
+            f=st.date_input("Fecha",date.today()); cat=st.selectbox("Categoría",["Preparación del terreno","Semillas y plántulas","Fertilizantes","Agroquímicos","Mano de obra","Transporte","Maquinaria y herramientas","Riego","Otros"])
+            desc=st.text_input("Descripción"); supplier=st.text_input("Proveedor")
+        with x2:
+            qty=st.number_input("Cantidad",min_value=0.0); unit=st.text_input("Unidad")
+            price=st.number_input("Precio unitario COP",min_value=0.0,step=1000.0)
+            payer=st.text_input("Pagado por (nombre del socio o Caja común)")
+        notes=st.text_area("Observaciones"); st.write("**Total:**",money(qty*price))
+        ok=st.form_submit_button("Guardar gasto",use_container_width=True)
     if ok:
-        if not description.strip() or total <= 0:
-            st.warning("Añade una descripción y un importe mayor que cero.")
+        if not desc.strip() or qty*price<=0: st.warning("Completa descripción e importe.")
         else:
-            add_row("expenses", {"spent_on":str(spent_on),"category":category,"description":description,"supplier":supplier,"quantity":quantity,"unit":unit,"unit_price":unit_price,"total":total,"paid_by":paid_by,"notes":notes})
-            st.success("Gasto guardado y compartido.")
-            st.rerun()
-    st.divider()
-    st.markdown("#### Historial de gastos")
-    st.dataframe(pd.DataFrame(expenses), use_container_width=True, hide_index=True) if expenses else st.info("Sin registros todavía.")
+            insert("expenses",{"spent_on":str(f),"category":cat,"description":desc,"supplier":supplier,"quantity":qty,"unit":unit,"unit_price":price,"total":qty*price,"paid_by":payer,"notes":notes})
+            st.success("Gasto guardado."); st.rerun()
+    st.divider(); st.markdown("#### Historial y edición")
+    st.download_button("⬇️ Exportar gastos a Excel",excel_bytes({"Gastos":expenses}),"finca_gastos.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if expenses:
+        st.dataframe(frame(expenses),use_container_width=True,hide_index=True)
+        choices={f'{r["spent_on"]} · {r["description"]} · {money(r["total"])}':r for r in expenses}
+        label=st.selectbox("Selecciona un gasto para modificar",list(choices))
+        rec=choices[label]
+        with st.form("expense_edit"):
+            desc2=st.text_input("Descripción",rec.get("description","")); total2=st.number_input("Total COP",min_value=0.0,value=float(rec.get("total") or 0),step=1000.0)
+            payer2=st.text_input("Pagado por",rec.get("paid_by") or ""); note2=st.text_area("Observaciones",rec.get("notes") or "")
+            save=st.form_submit_button("Guardar cambios")
+        if save:
+            update("expenses",rec["id"],{"description":desc2,"total":total2,"paid_by":payer2,"notes":note2})
+            st.success("Modificación guardada y auditada."); st.rerun()
+        if admin():
+            with st.expander("Eliminar gasto (solo administrador)"):
+                confirm=st.checkbox("Confirmo que deseo eliminar este gasto")
+                if st.button("Eliminar gasto seleccionado",disabled=not confirm):
+                    delete("expenses",rec["id"]); st.success("Eliminado. La auditoría conserva el evento."); st.rerun()
+    else: st.info("No hay gastos registrados.")
 
-elif page == "Aportaciones":
-    st.subheader("Aportaciones de los socios")
-    with st.form("contribution_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            partner = st.text_input("Nombre del socio")
-            amount = st.number_input("Importe aportado (COP)", min_value=0.0, step=10000.0)
-        with col2:
-            contributed_on = st.date_input("Fecha", value=date.today())
-            method = st.selectbox("Forma de aportación", ["Efectivo","Transferencia","Consignación","Otro"])
-        reference = st.text_input("Referencia / comprobante")
-        notes = st.text_area("Observaciones")
-        ok = st.form_submit_button("Registrar aportación", use_container_width=True)
+elif page=="Aportaciones":
+    st.subheader("Aportaciones de socios")
+    with st.form("contrib_add",clear_on_submit=True):
+        p=st.text_input("Socio"); amt=st.number_input("Importe COP",min_value=0.0,step=10000.0)
+        dt=st.date_input("Fecha",date.today()); method=st.selectbox("Forma",["Efectivo","Transferencia","Consignación","Otro"])
+        ref=st.text_input("Referencia"); note=st.text_area("Observaciones")
+        ok=st.form_submit_button("Registrar aportación")
     if ok:
-        if not partner.strip() or amount <= 0:
-            st.warning("Indica el socio y un importe válido.")
-        else:
-            add_row("contributions", {"partner":partner,"amount":amount,"contributed_on":str(contributed_on),"method":method,"reference":reference,"notes":notes})
-            st.success("Aportación registrada.")
-            st.rerun()
-    st.markdown("#### Total aportado por socio")
-    if contributions:
-        df = pd.DataFrame(contributions)
-        st.dataframe(df.groupby("partner",as_index=False)["amount"].sum(), use_container_width=True, hide_index=True)
-        st.dataframe(df, use_container_width=True, hide_index=True)
-    else: st.info("Todavía no hay aportaciones.")
+        if not p.strip() or amt<=0: st.warning("Indica socio e importe.")
+        else: insert("contributions",{"partner":p,"amount":amt,"contributed_on":str(dt),"method":method,"reference":ref,"notes":note}); st.success("Aportación registrada."); st.rerun()
+    st.dataframe(frame(contributions),use_container_width=True,hide_index=True) if contributions else st.info("Sin aportaciones.")
 
-elif page == "Trabajadores y jornales":
-    st.subheader("Registrar trabajador o jornal")
-    with st.form("worker_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            worker = st.text_input("Nombre del trabajador")
-            work_date = st.date_input("Fecha del trabajo", value=date.today())
-            task = st.text_input("Labor realizada", placeholder="Ej. Limpieza, deshoje, siembra")
-        with col2:
-            days = st.number_input("Jornales / días", min_value=0.0, step=0.5)
-            daily_rate = st.number_input("Valor por jornal (COP)", min_value=0.0, step=1000.0)
-            paid = st.selectbox("Estado", ["Pendiente","Pagado"])
-        total = days*daily_rate
-        st.write("**Total:**", money(total))
-        ok = st.form_submit_button("Guardar jornal", use_container_width=True)
+elif page=="Trabajadores y jornales":
+    st.subheader("Trabajadores y jornales")
+    with st.form("worker_add",clear_on_submit=True):
+        worker=st.text_input("Trabajador"); dt=st.date_input("Fecha",date.today()); task=st.text_input("Labor")
+        days=st.number_input("Jornales",min_value=0.0,step=.5); rate=st.number_input("Valor por jornal COP",min_value=0.0,step=1000.0)
+        status=st.selectbox("Estado",["Pendiente","Pagado"]); ok=st.form_submit_button("Guardar jornal")
     if ok:
-        if not worker.strip() or total <= 0: st.warning("Completa trabajador y valor.")
-        else:
-            add_row("workers", {"worker":worker,"work_date":str(work_date),"task":task,"days":days,"daily_rate":daily_rate,"total":total,"status":paid})
-            st.success("Jornal registrado."); st.rerun()
-    st.dataframe(pd.DataFrame(workers), use_container_width=True, hide_index=True) if workers else st.info("Sin jornales.")
+        if not worker.strip() or days*rate<=0: st.warning("Completa trabajador y valor.")
+        else: insert("workers",{"worker":worker,"work_date":str(dt),"task":task,"days":days,"daily_rate":rate,"total":days*rate,"status":status}); st.success("Jornal guardado."); st.rerun()
+    st.dataframe(frame(workers),use_container_width=True,hide_index=True) if workers else st.info("Sin jornales.")
 
-elif page == "Inventario":
+elif page=="Inventario":
     st.subheader("Inventario de insumos")
-    with st.form("inventory_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            product = st.text_input("Producto / insumo")
-            category = st.selectbox("Tipo", ["Semillas y plántulas","Fertilizantes","Agroquímicos","Herramientas","Combustible","Otros"])
-            quantity = st.number_input("Cantidad disponible", min_value=0.0, step=1.0)
-        with col2:
-            unit = st.text_input("Unidad", placeholder="sacos, unidades, litros")
-            min_stock = st.number_input("Stock mínimo", min_value=0.0, step=1.0)
-            location = st.text_input("Ubicación")
-        notes = st.text_area("Notas")
-        ok = st.form_submit_button("Guardar producto", use_container_width=True)
+    with st.form("inventory_add",clear_on_submit=True):
+        prod=st.text_input("Producto"); cat=st.selectbox("Tipo",["Semillas y plántulas","Fertilizantes","Agroquímicos","Herramientas","Combustible","Otros"])
+        qty=st.number_input("Cantidad",min_value=0.0); unit=st.text_input("Unidad"); minimum=st.number_input("Stock mínimo",min_value=0.0); loc=st.text_input("Ubicación")
+        ok=st.form_submit_button("Guardar producto")
     if ok:
-        if not product.strip(): st.warning("Escribe el nombre del producto.")
-        else:
-            add_row("inventory", {"product":product,"category":category,"quantity":quantity,"unit":unit,"min_stock":min_stock,"location":location,"notes":notes})
-            st.success("Producto guardado."); st.rerun()
-    if inventory:
-        df = pd.DataFrame(inventory)
-        st.dataframe(df, use_container_width=True, hide_index=True)
-        low = [x for x in inventory if float(x.get("quantity",0)) <= float(x.get("min_stock",0))]
-        if low: st.warning("Stock bajo: " + ", ".join(x["product"] for x in low))
-    else: st.info("Inventario vacío.")
+        if prod.strip(): insert("inventory",{"product":prod,"category":cat,"quantity":qty,"unit":unit,"min_stock":minimum,"location":loc}); st.success("Producto guardado."); st.rerun()
+        else: st.warning("Escribe el nombre.")
+    st.dataframe(frame(inventory),use_container_width=True,hide_index=True) if inventory else st.info("Inventario vacío.")
+    low=[i for i in inventory if float(i.get("quantity") or 0)<=float(i.get("min_stock") or 0)]
+    if low: st.warning("Stock bajo: "+", ".join(i["product"] for i in low))
 
-elif page == "Facturas y recibos":
-    st.subheader("Registro de facturas y recibos")
-    st.info("En esta primera versión se registra la referencia del documento. La carga de archivos requiere crear un bucket privado en Supabase Storage; está prevista como siguiente mejora.")
-    with st.form("receipt_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            doc_date = st.date_input("Fecha del documento", value=date.today())
-            doc_type = st.selectbox("Tipo", ["Factura","Recibo","Comprobante de transferencia","Otro"])
-            number = st.text_input("Número / referencia")
-        with col2:
-            amount = st.number_input("Importe (COP)", min_value=0.0, step=1000.0)
-            related = st.selectbox("Relacionado con", ["Gasto","Aportación","Venta","Otro"])
-            issuer = st.text_input("Emisor / establecimiento")
-        notes = st.text_area("Notas")
-        ok = st.form_submit_button("Guardar documento", use_container_width=True)
+elif page=="Facturas y recibos":
+    st.subheader("Facturas, recibos y comprobantes")
+    st.caption("Archivos privados en Supabase Storage. Los socios autenticados pueden abrirlos desde la aplicación.")
+    with st.form("receipt_add",clear_on_submit=True):
+        dt=st.date_input("Fecha documento",date.today()); typ=st.selectbox("Tipo",["Factura","Recibo","Comprobante de transferencia","Otro"])
+        number=st.text_input("Número / referencia"); amount=st.number_input("Importe COP",min_value=0.0)
+        issuer=st.text_input("Emisor / establecimiento"); related=st.selectbox("Relacionado con",["Gasto","Aportación","Venta","Otro"])
+        notes=st.text_area("Notas"); file=st.file_uploader("Adjuntar fotografía o PDF",type=["pdf","png","jpg","jpeg","webp"])
+        ok=st.form_submit_button("Guardar documento")
     if ok:
-        add_row("receipts", {"doc_date":str(doc_date),"doc_type":doc_type,"number":number,"amount":amount,"related":related,"issuer":issuer,"notes":notes})
-        st.success("Documento registrado."); st.rerun()
-    st.dataframe(pd.DataFrame(receipts), use_container_width=True, hide_index=True) if receipts else st.info("Sin documentos.")
+        path=None
+        if file:
+            path=f'{st.session_state["user_id"]}/{datetime.now().strftime("%Y%m%d%H%M%S%f")}_{file.name.replace(" ","_")}'
+            try: supabase.storage.from_(BUCKET).upload(path,file.getvalue(),{"content-type":file.type,"upsert":"false"})
+            except Exception as e: st.error("No se pudo subir el archivo. Comprueba el bucket privado y sus políticas."); st.stop()
+        insert("receipts",{"doc_date":str(dt),"doc_type":typ,"number":number,"amount":amount,"related":related,"issuer":issuer,"notes":notes,"storage_path":path,"file_name":file.name if file else None})
+        st.success("Documento guardado."); st.rerun()
+    if receipts:
+        st.dataframe(frame(receipts).drop(columns=["storage_path"],errors="ignore"),use_container_width=True,hide_index=True)
+        for rec in receipts:
+            if rec.get("storage_path"):
+                with st.expander(f'{rec.get("doc_type")} · {rec.get("file_name") or rec.get("number") or rec["id"]}'):
+                    try:
+                        signed=supabase.storage.from_(BUCKET).create_signed_url(rec["storage_path"],300)
+                        st.link_button("Abrir archivo (enlace válido 5 minutos)",signed["signedURL"])
+                    except Exception: st.warning("No se pudo generar el enlace. Comprueba permisos de Storage.")
+    else: st.info("No hay documentos.")
 
-elif page == "Ingresos y ventas":
-    st.subheader("Registrar ingreso o venta")
-    with st.form("sale_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            sale_date = st.date_input("Fecha de venta", value=date.today())
-            buyer = st.text_input("Comprador")
-            product = st.text_input("Producto", value="Plátano")
-        with col2:
-            quantity = st.number_input("Cantidad vendida", min_value=0.0, step=1.0)
-            unit = st.text_input("Unidad", value="kg")
-            unit_price = st.number_input("Precio por unidad (COP)", min_value=0.0, step=100.0)
-        total = quantity*unit_price
-        st.write("**Total venta:**", money(total))
-        notes = st.text_area("Observaciones")
-        ok = st.form_submit_button("Guardar venta", use_container_width=True)
+elif page=="Ingresos y ventas":
+    st.subheader("Ingresos y ventas")
+    with st.form("sales_add",clear_on_submit=True):
+        dt=st.date_input("Fecha",date.today()); buyer=st.text_input("Comprador"); prod=st.text_input("Producto",value="Plátano")
+        qty=st.number_input("Cantidad",min_value=0.0); unit=st.selectbox("Unidad",["kg","toneladas","racimos","cajas"])
+        price=st.number_input("Precio unitario COP",min_value=0.0); notes=st.text_area("Observaciones")
+        ok=st.form_submit_button("Guardar venta")
     if ok:
-        if total <= 0: st.warning("Introduce cantidad y precio.")
-        else:
-            add_row("sales", {"sale_date":str(sale_date),"buyer":buyer,"product":product,"quantity":quantity,"unit":unit,"unit_price":unit_price,"total":total,"notes":notes})
-            st.success("Venta registrada."); st.rerun()
-    st.dataframe(pd.DataFrame(sales), use_container_width=True, hide_index=True) if sales else st.info("Sin ventas.")
+        if qty*price<=0: st.warning("Cantidad y precio deben ser mayores que cero.")
+        else: insert("sales",{"sale_date":str(dt),"buyer":buyer,"product":prod,"quantity":qty,"unit":unit,"unit_price":price,"total":qty*price,"notes":notes}); st.success("Venta guardada."); st.rerun()
+    st.dataframe(frame(sales),use_container_width=True,hide_index=True) if sales else st.info("Sin ventas.")
 
-elif page == "Producción y cosecha":
+elif page=="Producción y cosecha":
     st.subheader("Producción y cosecha")
-    with st.form("harvest_form", clear_on_submit=True):
-        col1,col2 = st.columns(2)
-        with col1:
-            harvest_date = st.date_input("Fecha de cosecha", value=date.today())
-            plot = st.text_input("Lote / parcela")
-            quality = st.selectbox("Calidad", ["Primera","Segunda","Tercera","Mixta"])
-        with col2:
-            quantity = st.number_input("Cantidad cosechada", min_value=0.0, step=1.0)
-            unit = st.selectbox("Unidad", ["kg","toneladas","racimos","cajas"])
-            rejected = st.number_input("Cantidad descartada", min_value=0.0, step=1.0)
-        notes = st.text_area("Observaciones")
-        ok = st.form_submit_button("Registrar cosecha", use_container_width=True)
+    with st.form("harvest_add",clear_on_submit=True):
+        dt=st.date_input("Fecha",date.today()); plot=st.text_input("Lote / parcela"); quality=st.selectbox("Calidad",["Primera","Segunda","Tercera","Mixta"])
+        qty=st.number_input("Cantidad cosechada",min_value=0.0); unit=st.selectbox("Unidad",["kg","toneladas","racimos","cajas"])
+        rejected=st.number_input("Cantidad descartada",min_value=0.0); notes=st.text_area("Observaciones")
+        ok=st.form_submit_button("Registrar cosecha")
     if ok:
-        if quantity <= 0: st.warning("Introduce una cantidad cosechada.")
+        if qty<=0: st.warning("Introduce cantidad.")
+        else: insert("harvests",{"harvest_date":str(dt),"plot":plot,"quality":quality,"quantity":qty,"unit":unit,"rejected":rejected,"notes":notes}); st.success("Cosecha guardada."); st.rerun()
+    st.dataframe(frame(harvests),use_container_width=True,hide_index=True) if harvests else st.info("Sin cosechas.")
+
+elif page=="Gestión de registros":
+    st.subheader("Edición y control de movimientos")
+    st.caption("Los cambios quedan registrados automáticamente en Auditoría. La eliminación está reservada al administrador.")
+    labels={"expenses":"Gastos","contributions":"Aportaciones","workers":"Jornales","inventory":"Inventario","receipts":"Facturas/recibos","sales":"Ventas","harvests":"Cosechas"}
+    table_label=st.selectbox("Tipo de registro",list(labels.values()))
+    table=next(k for k,v in labels.items() if v==table_label)
+    records=data[table]
+    if records:
+        df=frame(records)
+        protected=[c for c in ["id","created_at","created_by"] if c in df.columns]
+        edited=st.data_editor(df,use_container_width=True,hide_index=True,num_rows="fixed",disabled=protected,key=f"edit_{table}")
+        if st.button("Guardar cambios de esta tabla",key=f"save_{table}"):
+            original={str(r["id"]):r for r in records}
+            changed=0
+            for row in edited.to_dict("records"):
+                rid=str(row["id"]); old=original.get(rid,{})
+                payload={k:(None if pd.isna(v) else v) for k,v in row.items() if k not in ["id","created_at","created_by","updated_by"] and str(v)!=str(old.get(k))}
+                if payload:
+                    update(table,rid,payload); changed+=1
+            if changed: st.success(f"{changed} registro(s) actualizado(s) y auditado(s)."); st.rerun()
+            else: st.info("No detecté cambios.")
+        if admin():
+            with st.expander("Eliminar un registro"):
+                opts={f'{r.get("id")} · {r.get("description") or r.get("partner") or r.get("worker") or r.get("product") or r.get("number") or r.get("buyer") or "Registro"}':r for r in records}
+                chosen=st.selectbox("Registro",list(opts),key=f"del_{table}")
+                sure=st.checkbox("Confirmo la eliminación; quedará registrada en auditoría",key=f"confirm_{table}")
+                if st.button("Eliminar definitivamente",disabled=not sure,key=f"delete_{table}"):
+                    delete(table,opts[chosen]["id"]); st.success("Registro eliminado y evento auditado."); st.rerun()
+    else: st.info("No hay registros en esta tabla.")
+
+elif page=="Socios y balances":
+    st.subheader("Balance individual de los socios")
+    st.info("El porcentaje determina cómo se reparte el coste total. Se inicia con 25 % por socio y el administrador puede cambiarlo. Las aportaciones y los gastos pagados directamente se acreditan por separado.")
+    names=sorted(set([r.get("partner","") for r in contributions]+[r.get("paid_by","") for r in expenses])); names=[n for n in names if n and n.lower()!="caja común"]
+    if not names: names=["Socio 1","Socio 2","Socio 3","Socio 4"]
+    sharemap={s["partner"]:float(s["share_percent"]) for s in shares}
+    default_pct=100/len(names)
+    total_project=cost_exp+cost_workers
+    rows_out=[]
+    for name in names:
+        pct=sharemap.get(name,default_pct)
+        cash=sum(float(r.get("amount") or 0) for r in contributions if r.get("partner")==name)
+        paid=sum(float(r.get("total") or 0) for r in expenses if r.get("paid_by")==name)
+        due=total_project*pct/100
+        rows_out.append({"Socio":name,"Participación %":pct,"Aportaciones COP":cash,"Gastos pagados directamente COP":paid,"Total acreditado COP":cash+paid,"Parte del coste COP":due,"Saldo a favor / (pendiente) COP":cash+paid-due})
+    st.dataframe(pd.DataFrame(rows_out),use_container_width=True,hide_index=True)
+    st.caption("Saldo positivo = ha cubierto más que su parte estimada. Saldo negativo = tiene una aportación pendiente estimada. No equivale por sí solo a una deuda legal entre socios.")
+    st.metric("Coste total considerado",money(total_project))
+
+elif page=="Informes":
+    st.subheader("Informes mensuales y anuales")
+    today=date.today(); year=st.selectbox("Año",list(range(today.year-5,today.year+2)),index=5)
+    month=st.selectbox("Mes",["Todo el año","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"])
+    month_num=["Todo el año","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"].index(month)
+    start=f"{year}-01-01" if month_num==0 else f"{year}-{month_num:02d}-01"
+    end=f"{year}-12-31" if month_num==0 else f"{year}-{month_num:02d}-31"
+    ex=period_filter(expenses,"spent_on",start,end); co=period_filter(contributions,"contributed_on",start,end)
+    sa=period_filter(sales,"sale_date",start,end); ha=period_filter(harvests,"harvest_date",start,end)
+    wo=period_filter(workers,"work_date",start,end)
+    exsum=sum(float(x.get("total") or 0) for x in ex); sasum=sum(float(x.get("total") or 0) for x in sa)
+    x,y,z=st.columns(3); x.metric("Gastos del periodo",money(exsum)); y.metric("Ventas del periodo",money(sasum)); z.metric("Resultado",money(sasum-exsum))
+    st.markdown("#### Evolución mensual de gastos e ingresos")
+    monthly=[]
+    for m in range(1,13):
+        key=f"{year}-{m:02d}"
+        monthly.append({"Mes":key,"Gastos":sum(float(x.get("total") or 0) for x in expenses if str(x.get("spent_on","")).startswith(key)),
+                        "Ventas":sum(float(x.get("total") or 0) for x in sales if str(x.get("sale_date","")).startswith(key))})
+    st.line_chart(pd.DataFrame(monthly).set_index("Mes"))
+    st.download_button("⬇️ Descargar informe Excel",excel_bytes({"Gastos":ex,"Aportaciones":co,"Jornales":wo,"Ventas":sa,"Cosechas":ha}),f"informe_finca_{year}_{month_num:02d}.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    # Unit conversion: do not infer bunches/boxes into kilograms.
+    kg=sum(float(h["quantity"])*(1000 if h.get("unit")=="toneladas" else 1) for h in ha if h.get("unit") in ["kg","toneladas"])
+    period_cost=exsum+sum(float(w.get("total") or 0) for w in wo)
+    hectares=float(farm_config[0]["hectares"]) if farm_config else 4.0
+    st.metric("Coste registrado por hectárea",money(period_cost/hectares))
+    st.caption(f"Superficie configurada: {hectares:g} ha. El cálculo incluye gastos y jornales registrados en el periodo.")
+    if kg>0:
+        st.metric("Coste registrado por kg cosechado",money(period_cost/kg))
+    else:
+        st.info("Para calcular coste/kg, registra cosechas en kg o toneladas. Racimos y cajas no se convierten sin un peso real.")
+
+elif page=="Auditoría":
+    st.subheader("Registro de auditoría")
+    st.caption("Historial automático de altas, modificaciones y eliminaciones. El registro lo genera la base de datos.")
+    logs=data["audit_log"]
+    st.dataframe(frame(logs),use_container_width=True,hide_index=True) if logs else st.info("Todavía no hay eventos auditados.")
+    st.download_button("⬇️ Exportar auditoría",excel_bytes({"Auditoría":logs}),"auditoria_finca.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+elif page=="Administración" and admin():
+    st.subheader("Configuración de socios y participaciones")
+    current_hectares=float(farm_config[0]["hectares"]) if farm_config else 4.0
+    with st.form("farm_area"):
+        hectares=st.number_input("Superficie real de la finca (hectáreas)",min_value=0.1,max_value=1000.0,value=current_hectares,step=0.1)
+        save_area=st.form_submit_button("Guardar superficie")
+    if save_area:
+        supabase.table("farm_config").upsert({"id":1,"hectares":hectares,"updated_by":st.session_state["user_id"]}).execute()
+        st.success("Superficie guardada."); st.rerun()
+    st.warning("La suma de los porcentajes debe ser exactamente 100 %. Configura nombres y porcentajes acordados entre los cuatro socios.")
+    existing={x["partner"]:x for x in shares}
+    with st.form("share_setup"):
+        for i in range(4):
+            old=list(existing.values())[i] if i<len(existing) else {}
+            n=st.text_input(f"Socio {i+1}",value=old.get("partner",f"Socio {i+1}"),key=f"pname{i}")
+            pct=st.number_input(f"Participación {i+1} (%)",min_value=0.0,max_value=100.0,value=float(old.get("share_percent",25)),step=1.0,key=f"pshare{i}")
+        save=st.form_submit_button("Guardar participaciones")
+    if save:
+        entries=[(st.session_state[f"pname{i}"].strip(),float(st.session_state[f"pshare{i}"])) for i in range(4)]
+        if any(not n for n,p in entries) or abs(sum(p for n,p in entries)-100)>0.001: st.error("Completa los cuatro nombres y asegúrate de que sumen 100 %.")
         else:
-            add_row("harvests", {"harvest_date":str(harvest_date),"plot":plot,"quality":quality,"quantity":quantity,"unit":unit,"rejected":rejected,"notes":notes})
-            st.success("Cosecha registrada."); st.rerun()
-    st.dataframe(pd.DataFrame(harvests), use_container_width=True, hide_index=True) if harvests else st.info("Sin cosechas.")
+            for n,pct in entries:
+                supabase.table("partner_shares").upsert({"partner":n,"share_percent":pct,"updated_by":st.session_state["user_id"]},on_conflict="partner").execute()
+            st.success("Participaciones guardadas."); st.rerun()
+    st.divider()
+    st.markdown("#### Exportación general")
+    st.download_button("⬇️ Descargar todos los datos en Excel",excel_bytes({t:data[t] for t in ["expenses","contributions","workers","inventory","sales","harvests","receipts","audit_log"]}),"respaldo_finca_control.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.markdown("#### Permisos")
+    st.write("Los socios pueden consultar, registrar y modificar datos. Solo el administrador puede eliminar registros y administrar participaciones.")
+    st.caption("Para asignar administradores, sigue las instrucciones de migration_v2.sql.")
 
 st.divider()
-st.caption("Finca Control · Primera versión MVP · Datos compartidos mediante Supabase. Exporta copias de seguridad periódicas.")
+st.caption("Finca Control 2.0 · Supabase PostgreSQL + Storage · COP · Actualización automática cada 5 segundos")
